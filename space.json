@@ -1,0 +1,8 @@
+{
+  "runtime": "typescript",
+  "platformVersion": 31,
+  "entry": "client/dist/index.html",
+  "name": "日本株スクリーナー",
+  "slug": "ri-ben-zhu-sukurina-2",
+  "managedCronJobs": ["stock-screener-daily-refresh"]
+}

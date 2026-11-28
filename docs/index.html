@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>日本株スクリーナー（TOPIX）</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#ffffff; --text:#1a1d21; --muted:#6b7280; --border:#e2e5ea; --accent:#2563eb; --accent-bg:#eaf1fe; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#121417; --card:#1c1f24; --text:#e8eaed; --muted:#9aa3af; --border:#2e3238; --accent:#6ea8fe; --accent-bg:#22314d; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; background:var(--bg); color:var(--text); font-size:14px; }
+  header { padding:16px 16px 8px; max-width:1200px; margin:0 auto; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .meta { color:var(--muted); font-size:12px; line-height:1.6; }
+  main { max-width:1200px; margin:0 auto; padding:8px 16px 32px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:12px; margin-bottom:12px; }
+  .presets { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+  .presets button { border:1px solid var(--border); background:var(--card); color:var(--text); border-radius:999px; padding:6px 14px; font-size:13px; cursor:pointer; }
+  .presets button.active { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .filters { display:grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap:8px 16px; }
+  .filter { display:flex; align-items:center; gap:8px; padding:6px 8px; border:1px solid var(--border); border-radius:8px; }
+  .filter.off { opacity:.45; }
+  .filter label { flex:0 0 118px; font-size:13px; display:flex; align-items:center; gap:6px; cursor:pointer; }
+  .filter input[type=range] { flex:1; min-width:60px; accent-color:var(--accent); }
+  .filter input[type=number] { width:76px; padding:4px 6px; border:1px solid var(--border); border-radius:6px; background:var(--card); color:var(--text); font-size:13px; }
+  .filter .unit { color:var(--muted); font-size:12px; flex:0 0 44px; }
+  .toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:12px; }
+  .toolbar input[type=search], .toolbar select { padding:7px 10px; border:1px solid var(--border); border-radius:8px; background:var(--card); color:var(--text); font-size:14px; }
+  .toolbar input[type=search] { flex:1; min-width:160px; }
+  .count { font-weight:600; }
+  .tablewrap { overflow-x:auto; border:1px solid var(--border); border-radius:10px; background:var(--card); }
+  table { border-collapse:collapse; width:100%; white-space:nowrap; font-size:13px; }
+  th, td { padding:7px 9px; border-bottom:1px solid var(--border); text-align:right; }
+  th { cursor:pointer; user-select:none; background:var(--accent-bg); position:sticky; top:0; }
+  th:nth-child(2), td:nth-child(2), th:nth-child(3), td:nth-child(3) { text-align:left; }
+  td:first-child, th:first-child { text-align:left; }
+  tbody tr { cursor:pointer; }
+  tbody tr:hover { background:var(--accent-bg); }
+  .null { color:var(--muted); }
+  .note { color:var(--muted); font-size:12px; margin-top:8px; }
+  dialog { border:1px solid var(--border); border-radius:12px; background:var(--card); color:var(--text); max-width:420px; width:92vw; }
+  dialog h2 { font-size:16px; margin:0 0 8px; }
+  dialog table { white-space:normal; }
+  dialog td:first-child { color:var(--muted); text-align:left; }
+  dialog td:last-child { text-align:right; font-weight:600; }
+  dialog button { margin-top:12px; padding:7px 16px; border:1px solid var(--border); border-radius:8px; background:var(--card); color:var(--text); cursor:pointer; }
+</style>
+</head>
+<body>
+<header>
+  <h1>日本株スクリーナー（TOPIX）</h1>
+  <div class="meta" id="meta">読み込み中…</div>
+</header>
+<main>
+  <div class="presets" id="presets"></div>
+  <div class="card"><div class="filters" id="filters"></div></div>
+  <div class="toolbar">
+    <input type="search" id="q" placeholder="銘柄名・コードで検索">
+    <select id="sector"><option value="">業種すべて</option></select>
+    <span class="count" id="count"></span>
+  </div>
+  <div class="tablewrap">
+    <table>
+      <thead><tr id="thead"></tr></thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+  <div class="note" id="limitnote"></div>
+  <div class="note">データ出典: Yahoo Finance（株価は約20分遅延の無料データ）／銘柄一覧: JPX東証上場銘柄一覧。財務指標は取得日時点の値です。本アプリは投資助言を行うものではありません。</div>
+</main>
+<dialog id="detail"></dialog>
+<script>
+const COND = [
+  { key:"roe",          label:"ROE",          unit:"% 以上", op:">=", defOn:true,  def:10, min:0,   max:40,    step:0.5 },
+  { key:"roa",          label:"ROA",          unit:"% 以上", op:">=", defOn:false, def:3,  min:0,   max:20,    step:0.5 },
+  { key:"opMargin",     label:"営業利益率",    unit:"% 以上", op:">=", defOn:false, def:10, min:0,   max:40,    step:0.5 },
+  { key:"epsGrowth",    label:"EPS成長率",    unit:"% 超",   op:">",  defOn:true,  def:0,  min:-20, max:100,   step:1 },
+  { key:"revGrowth",    label:"売上成長率",    unit:"% 以上", op:">=", defOn:false, def:0,  min:-20, max:50,    step:1 },
+  { key:"per",          label:"PER",          unit:"倍 以下", op:"<=", defOn:true,  def:20, min:0,   max:100,   step:1 },
+  { key:"pbr",          label:"PBR",          unit:"倍 以下", op:"<=", defOn:false, def:2,  min:0,   max:10,    step:0.1 },
+  { key:"divYield",     label:"配当利回り",    unit:"% 以上", op:">=", defOn:true,  def:2,  min:0,   max:8,     step:0.1 },
+  { key:"payout",       label:"配当性向",      unit:"% 以下", op:"<=", defOn:false, def:60, min:0,   max:100,   step:1 },
+  { key:"marketCapOku", label:"時価総額",      unit:"億円 以上", op:">=", defOn:false, def:1000, min:0, max:100000, step:100 },
+  { key:"debtToEquity", label:"負債資本倍率",  unit:"% 以下", op:"<=", defOn:false, def:100, min:0,  max:300,   step:5 },
+];
+const PRESETS = {
+  "おすすめ":   { roe:[true,10], epsGrowth:[true,0], per:[true,20], divYield:[true,2] },
+  "高配当":     { divYield:[true,3.5], payout:[true,60], roe:[true,8] },
+  "割安":       { per:[true,10], pbr:[true,1], divYield:[true,2] },
+  "成長":       { epsGrowth:[true,10], revGrowth:[true,10], roe:[true,10] },
+  "財務堅実":   { debtToEquity:[true,50], roe:[true,8], roa:[true,5] },
+};
+const COLS = [
+  ["code","コード", v=>v], ["name","銘柄名", v=>v], ["sector","業種", v=>v],
+  ["price","株価", fmtPrice], ["marketCapOku","時価総額", fmtCap],
+  ["epsT","EPS実績", fmt2], ["epsF","EPS予想", fmt2],
+  ["roe","ROE%", fmt1], ["roa","ROA%", fmt1], ["opMargin","営業利益率%", fmt1],
+  ["epsGrowth","EPS成長率%", fmt1], ["revGrowth","売上成長率%", fmt1],
+  ["per","PER", fmt2], ["pbr","PBR", fmt2], ["divYield","配当利回り%", fmt1], ["payout","配当性向%", fmt1],
+];
+function fmtPrice(v){ return v==null?null:Math.round(v).toLocaleString("ja-JP"); }
+function fmtCap(v){ if(v==null) return null; return v>=10000 ? (v/10000).toFixed(1)+"兆円" : Math.round(v).toLocaleString("ja-JP")+"億円"; }
+function fmt1(v){ return v==null?null:v.toFixed(1); }
+function fmt2(v){ return v==null?null:v.toFixed(2); }
+
+let stocks = [], state = {}, sortKey = "marketCapOku", sortDir = -1;
+const $ = id => document.getElementById(id);
+
+function buildFilters(){
+  const wrap = $("filters"); wrap.innerHTML = "";
+  for (const c of COND){
+    state[c.key] = { on: c.defOn, val: c.def };
+    const div = document.createElement("div");
+    div.className = "filter" + (c.defOn ? "" : " off"); div.id = "f-"+c.key;
+    div.innerHTML = `<label><input type="checkbox" ${c.defOn?"checked":""}> ${c.label}</label>
+      <input type="range" min="${c.min}" max="${c.max}" step="${c.step}" value="${c.def}">
+      <input type="number" min="${c.min}" max="${c.max}" step="${c.step}" value="${c.def}">
+      <span class="unit">${c.unit}</span>`;
+    const [chk, rng, num] = div.querySelectorAll("input");
+    chk.onchange = () => { state[c.key].on = chk.checked; div.classList.toggle("off", !chk.checked); markPreset(""); apply(); };
+    rng.oninput = () => { state[c.key].val = parseFloat(rng.value); num.value = rng.value; apply(); };
+    num.onchange = () => { state[c.key].val = parseFloat(num.value); rng.value = num.value; apply(); };
+    wrap.appendChild(div);
+  }
+}
+function setFilter(key, on, val){
+  const c = COND.find(x=>x.key===key); if(!c) return;
+  state[key] = { on, val };
+  const div = $("f-"+key); if(!div) return;
+  const [chk, rng, num] = div.querySelectorAll("input");
+  chk.checked = on; rng.value = val; num.value = val;
+  div.classList.toggle("off", !on);
+}
+function buildPresets(){
+  const wrap = $("presets");
+  const names = [...Object.keys(PRESETS), "すべて表示"];
+  for (const n of names){
+    const b = document.createElement("button");
+    b.textContent = n; b.dataset.name = n;
+    if (n === "おすすめ") b.classList.add("active");
+    b.onclick = () => {
+      for (const c of COND) setFilter(c.key, false, c.def);
+      if (PRESETS[n]) for (const [k,[on,val]] of Object.entries(PRESETS[n])) setFilter(k, on, val);
+      markPreset(n); apply();
+    };
+    wrap.appendChild(b);
+  }
+}
+function markPreset(n){
+  document.querySelectorAll("#presets button").forEach(b => b.classList.toggle("active", b.dataset.name === n));
+}
+function buildHead(){
+  const tr = $("thead"); tr.innerHTML = "";
+  for (const [key, label] of COLS){
+    const th = document.createElement("th");
+    th.textContent = label + (sortKey===key ? (sortDir===1 ? " ▲" : " ▼") : "");
+    th.onclick = () => { if (sortKey===key) sortDir *= -1; else { sortKey = key; sortDir = key==="name"||key==="code"||key==="sector" ? 1 : -1; } buildHead(); apply(); };
+    tr.appendChild(th);
+  }
+}
+function passes(s){
+  for (const c of COND){
+    const st = state[c.key]; if (!st.on) continue;
+    const v = s[c.key];
+    if (v == null) return false;
+    if (c.op === ">=" && !(v >= st.val)) return false;
+    if (c.op === ">"  && !(v >  st.val)) return false;
+    if (c.op === "<=" && !(v <= st.val)) return false;
+  }
+  return true;
+}
+function apply(){
+  const q = $("q").value.trim(), sec = $("sector").value;
+  let rows = stocks.filter(s => passes(s)
+    && (!sec || s.sector === sec)
+    && (!q || s.code.includes(q) || s.name.includes(q)));
+  rows.sort((a,b) => {
+    const x = a[sortKey], y = b[sortKey];
+    if (x == null && y == null) return 0;
+    if (x == null) return 1; if (y == null) return -1;
+    return (typeof x === "string" ? x.localeCompare(y, "ja") : x - y) * sortDir;
+  });
+  $("count").textContent = `該当 ${rows.length.toLocaleString("ja-JP")} 件 / 全 ${stocks.length.toLocaleString("ja-JP")} 件`;
+  const LIMIT = 500, show = rows.slice(0, LIMIT);
+  $("limitnote").textContent = rows.length > LIMIT ? `表示は上位 ${LIMIT} 件までです（現在の並び順）。条件を絞ると全件確認できます。` : "";
+  const tb = $("tbody"); tb.innerHTML = "";
+  for (const s of show){
+    const tr = document.createElement("tr");
+    tr.innerHTML = COLS.map(([key,,fmt]) => {
+      const t = fmt(s[key]);
+      return `<td>${t == null ? '<span class="null">−</span>' : t}</td>`;
+    }).join("");
+    tr.onclick = () => showDetail(s);
+    tb.appendChild(tr);
+  }
+}
+function showDetail(s){
+  const rows = [
+    ["コード", s.code], ["業種", s.sector], ["株価", fmtPrice(s.price) ? fmtPrice(s.price)+"円" : null],
+    ["時価総額", fmtCap(s.marketCapOku)], ["EPS（実績）", fmt2(s.epsT)], ["EPS（予想）", fmt2(s.epsF)],
+    ["ROE", fmt1(s.roe)+"%"], ["ROA", fmt1(s.roa)+"%"], ["営業利益率", fmt1(s.opMargin)+"%"],
+    ["EPS成長率", s.epsGrowth==null?null:fmt1(s.epsGrowth)+"%"], ["売上成長率", s.revGrowth==null?null:fmt1(s.revGrowth)+"%"],
+    ["PER（実績）", fmt2(s.per)], ["PER（予想）", fmt2(s.perF)], ["PBR", fmt2(s.pbr)],
+    ["配当利回り", fmt1(s.divYield)+"%"], ["配当性向", fmt1(s.payout)+"%"],
+    ["BPS", fmt2(s.bps)], ["DPS", fmt2(s.dps)], ["負債資本倍率", s.debtToEquity==null?null:fmt1(s.debtToEquity)+"%"],
+  ];
+  const d = $("detail");
+  d.innerHTML = `<h2>${s.name}（${s.code}）</h2><table>${rows.map(([k,v]) =>
+    `<tr><td>${k}</td><td>${v == null || v === "null%" ? "−" : v}</td></tr>`).join("")}</table>
+    <button onclick="document.getElementById('detail').close()">閉じる</button>`;
+  d.showModal();
+}
+async function init(){
+  buildFilters(); buildPresets(); buildHead();
+  const res = await fetch("data/stocks.json");
+  const data = await res.json();
+  stocks = data.stocks;
+  $("meta").innerHTML = `対象: ${data.universe} ${stocks.length.toLocaleString("ja-JP")}銘柄 ／ データ更新: ${data.updatedAt} ／ 財務データ: ${data.asOf}時点<br>条件の数値はスライダーと数値入力で自由に変更できます。行をタップすると詳細を表示します。`;
+  const secs = [...new Set(stocks.map(s => s.sector))].sort();
+  for (const sec of secs){ const o = document.createElement("option"); o.value = sec; o.textContent = sec; $("sector").appendChild(o); }
+  $("q").oninput = apply; $("sector").onchange = apply;
+  apply();
+}
+init();
+</script>
+</body>
+</html>

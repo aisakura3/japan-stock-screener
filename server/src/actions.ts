@@ -5,14 +5,20 @@
 //   fundamentals as of 2026-11-28, Yahoo Finance via yfinance; universe from
 //   the JPX listed-securities file). Runs once after publish; a no-op when
 //   rows already exist, so user data is never wiped.
-// - getStocks: the only read the client uses. Serves DB rows plus the
-//   bookkeeping meta (financial as-of date, last daily-update time).
-// - refreshDaily: the daily cron target. Fetches the latest prices for every
-//   stock from Yahoo Finance's spark endpoint (batches of 20 symbols, the
-//   endpoint's limit), recomputes PER / PBR / dividend yield / market cap
-//   from the stored epsT / bps / dps / share count, then starts an agent
-//   task that re-collects the fundamentals and saves them through
-//   applyFinancials. Stocks whose price fetch fails keep their stored price.
+// - getStocks: the read the client uses. Serves DB rows plus the
+//   bookkeeping meta (financial as-of date, last update time).
+// - refreshOnOpen: called by the client every time the screener is opened
+//   (and by the manual update button). There is no scheduled batch: data is
+//   fetched just before use. Prices are re-fetched from Yahoo Finance's
+//   spark endpoint (batches of 20 symbols, the endpoint's limit) only when
+//   the stored prices are stale (over 15 minutes old, or when forced);
+//   PER / PBR / dividend yield / market cap are recomputed from the stored
+//   epsT / bps / dps / share count. When the financial data is from a
+//   previous day, it also starts (at most once a day) the agent task that
+//   re-collects the fundamentals and saves them through applyFinancials.
+//   Stocks whose price fetch fails keep their stored price.
+// - refreshDaily: kept for compatibility; performs the same refresh
+//   unconditionally. No schedule calls it anymore.
 // - applyFinancials: save endpoint for the refresh agent task. Upserts
 //   fundamentals by code (new codes are added when name+sector are given,
 //   which is how the ~420 not-yet-collected TOPIX stocks get added later)
@@ -22,6 +28,7 @@ import {
 defineAction,
 z,
 type ActionsModule,
+type Ctx,
 type SpaceDb,
 } from "@hatch/space-sdk";
 import { asc, eq } from "drizzle-orm";
@@ -147,6 +154,131 @@ async function readMeta(db: Db): Promise<Map<string, string>> {
   return new Map(rows.map((r) => [r.key, r.value]));
 }
 
+// Prices older than this are re-fetched when the screener is opened. Yahoo
+// prices are already ~20 minutes delayed, so a shorter window buys nothing.
+const PRICE_STALE_MS = 15 * 60 * 1000;
+
+function todayInTokyo(): string {
+  // en-CA formats as YYYY-MM-DD.
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Tokyo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+// Fetches the latest price for every stock from Yahoo Finance's spark
+// endpoint, recomputes the price-derived ratios, and stamps the update
+// meta. Stocks whose fetch fails keep their stored price.
+async function refreshPrices(
+  db: Db,
+): Promise<{ updated: number; total: number }> {
+  const rows = await db.select().from(schema.stocks);
+
+  // Yahoo Finance spark endpoint: at most 20 symbols per request.
+  const priceMap = new Map<string, number>();
+  const chunks: string[][] = [];
+  for (let i = 0; i < rows.length; i += 20) {
+    chunks.push(rows.slice(i, i + 20).map((r) => r.code));
+  }
+  const CONCURRENCY = 5;
+  for (let i = 0; i < chunks.length; i += CONCURRENCY) {
+    const group = chunks.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      group.map(async (chunk) => {
+        try {
+          const symbols = chunk.map((c) => `${c}.T`).join(",");
+          const res = await fetch(
+            `https://query2.finance.yahoo.com/v7/finance/spark?symbols=${encodeURIComponent(symbols)}&range=1d&interval=1d`,
+            {
+              headers: {
+                "User-Agent":
+                  "Mozilla/5.0 (compatible; MuseStockScreener/1.0)",
+              },
+              signal: AbortSignal.timeout(25000),
+            },
+          );
+          if (!res.ok) return;
+          const data = (await res.json()) as {
+            spark?: { result?: SparkItem[] };
+          };
+          for (const item of data.spark?.result ?? []) {
+            const price = item.response?.[0]?.meta?.regularMarketPrice;
+            if (item.symbol && typeof price === "number" && price > 0) {
+              priceMap.set(item.symbol.replace(/\.T$/, ""), price);
+            }
+          }
+        } catch {
+          // Chunk failed: those stocks keep their stored prices.
+        }
+      }),
+    );
+  }
+
+  const statements: BatchItem<"sqlite">[] = [];
+  let updated = 0;
+  for (const row of rows) {
+    const price = priceMap.get(row.code);
+    if (price == null) continue;
+    updated += 1;
+    const derived = derivedFromPrice(
+      price,
+      row.epsT,
+      row.bps,
+      row.dps,
+      row.shares,
+      row.divYield,
+      row.marketCapOku,
+    );
+    statements.push(
+      db
+        .update(schema.stocks)
+        .set({
+          price,
+          per: derived.per,
+          pbr: derived.pbr,
+          divYield: derived.divYield,
+          marketCapOku: derived.marketCapOku,
+        })
+        .where(eq(schema.stocks.code, row.code)),
+    );
+  }
+  const nowIso = new Date().toISOString();
+  statements.push(metaUpsert(db, "data_updated_at", nowIso));
+  statements.push(metaUpsert(db, "price_updated_at", nowIso));
+  statements.push(metaUpsert(db, "price_updated_count", String(updated)));
+  statements.push(metaUpsert(db, "price_total_count", String(rows.length)));
+  await runBatch(db, statements);
+  return { updated, total: rows.length };
+}
+
+// Starts the agent task that re-collects fundamentals. Unless forced, it
+// runs at most once per Tokyo calendar day and only when the stored
+// financial data is from a previous day.
+async function startFinancialRefresh(
+  ctx: Ctx,
+  db: Db,
+  force: boolean,
+): Promise<boolean> {
+  const today = todayInTokyo();
+  if (!force) {
+    const meta = await readMeta(db);
+    const asOf = meta.get("financial_as_of");
+    if (asOf != null && asOf >= today) return false;
+    if (meta.get("financial_refresh_started_on") === today) return false;
+  }
+  try {
+    await ctx.agent.spawnTask(FINANCIAL_REFRESH_TASK, {
+      expectsAction: "applyFinancials",
+    });
+  } catch {
+    return false;
+  }
+  await metaUpsert(db, "financial_refresh_started_on", today);
+  return true;
+}
+
 interface SparkItem {
   symbol?: string;
   response?: Array<{ meta?: { regularMarketPrice?: number } }>;
@@ -181,6 +313,14 @@ const refreshDailyResponse = z.object({
   priceUpdated: z.number(),
   priceTotal: z.number(),
   financialTaskStarted: z.boolean(),
+});
+
+const refreshOnOpenResponse = z.object({
+  ok: z.literal(true),
+  pricesRefreshed: z.boolean(),
+  priceUpdated: z.number(),
+  priceTotal: z.number(),
+  financialRefreshStarted: z.boolean(),
 });
 
 const applyFinancialsResponse = z.object({
@@ -274,106 +414,67 @@ export const Actions = {
     },
   }),
 
+  refreshOnOpen: defineAction({
+    description:
+      "Called when the screener is opened (or the update button is pressed): re-fetches prices from Yahoo Finance when the stored prices are stale or forced, and starts the once-a-day fundamentals re-collection when the financial data is from a previous day.",
+    request: z.object({ force: z.boolean().optional() }),
+    response: refreshOnOpenResponse,
+    async handler(ctx, args): Promise<z.infer<typeof refreshOnOpenResponse>> {
+      const db = ctx.db<typeof schema>();
+      const meta = await readMeta(db);
+      const count = (key: string): number => {
+        const n = Number(meta.get(key));
+        return Number.isFinite(n) ? n : 0;
+      };
+      const lastPriceAt =
+        meta.get("price_updated_at") ?? meta.get("data_updated_at");
+      const lastMs = lastPriceAt ? Date.parse(lastPriceAt) : Number.NaN;
+      const stale =
+        args.force === true ||
+        !Number.isFinite(lastMs) ||
+        Date.now() - lastMs > PRICE_STALE_MS;
+
+      let pricesRefreshed = false;
+      let priceUpdated = count("price_updated_count");
+      let priceTotal = count("price_total_count");
+      if (stale) {
+        const result = await refreshPrices(db);
+        pricesRefreshed = true;
+        priceUpdated = result.updated;
+        priceTotal = result.total;
+      }
+      const financialRefreshStarted = await startFinancialRefresh(
+        ctx,
+        db,
+        false,
+      );
+      if (pricesRefreshed || financialRefreshStarted) {
+        ctx.invalidateQueries();
+      }
+      return {
+        ok: true,
+        pricesRefreshed,
+        priceUpdated,
+        priceTotal,
+        financialRefreshStarted,
+      };
+    },
+  }),
+
   refreshDaily: defineAction({
     description:
-      "Daily refresh: fetches the latest prices for all stocks from Yahoo Finance, recomputes price-derived ratios, and starts the agent task that re-collects fundamentals into applyFinancials.",
+      "Full refresh (prices plus fundamentals re-collection), kept for compatibility; no schedule calls it anymore — refreshOnOpen is the entry point.",
     request: z.object({}),
     response: refreshDailyResponse,
     async handler(ctx): Promise<z.infer<typeof refreshDailyResponse>> {
       const db = ctx.db<typeof schema>();
-      const rows = await db.select().from(schema.stocks);
-
-      // Yahoo Finance spark endpoint: at most 20 symbols per request.
-      const priceMap = new Map<string, number>();
-      const chunks: string[][] = [];
-      for (let i = 0; i < rows.length; i += 20) {
-        chunks.push(rows.slice(i, i + 20).map((r) => r.code));
-      }
-      const CONCURRENCY = 5;
-      for (let i = 0; i < chunks.length; i += CONCURRENCY) {
-        const group = chunks.slice(i, i + CONCURRENCY);
-        await Promise.all(
-          group.map(async (chunk) => {
-            try {
-              const symbols = chunk.map((c) => `${c}.T`).join(",");
-              const res = await fetch(
-                `https://query2.finance.yahoo.com/v7/finance/spark?symbols=${encodeURIComponent(symbols)}&range=1d&interval=1d`,
-                {
-                  headers: {
-                    "User-Agent":
-                      "Mozilla/5.0 (compatible; MuseStockScreener/1.0)",
-                  },
-                  signal: AbortSignal.timeout(25000),
-                },
-              );
-              if (!res.ok) return;
-              const data = (await res.json()) as {
-                spark?: { result?: SparkItem[] };
-              };
-              for (const item of data.spark?.result ?? []) {
-                const price = item.response?.[0]?.meta?.regularMarketPrice;
-                if (item.symbol && typeof price === "number" && price > 0) {
-                  priceMap.set(item.symbol.replace(/\.T$/, ""), price);
-                }
-              }
-            } catch {
-              // Chunk failed: those stocks keep their stored prices.
-            }
-          }),
-        );
-      }
-
-      const statements: BatchItem<"sqlite">[] = [];
-      let updated = 0;
-      for (const row of rows) {
-        const price = priceMap.get(row.code);
-        if (price == null) continue;
-        updated += 1;
-        const derived = derivedFromPrice(
-          price,
-          row.epsT,
-          row.bps,
-          row.dps,
-          row.shares,
-          row.divYield,
-          row.marketCapOku,
-        );
-        statements.push(
-          db
-            .update(schema.stocks)
-            .set({
-              price,
-              per: derived.per,
-              pbr: derived.pbr,
-              divYield: derived.divYield,
-              marketCapOku: derived.marketCapOku,
-            })
-            .where(eq(schema.stocks.code, row.code)),
-        );
-      }
-      statements.push(
-        metaUpsert(db, "data_updated_at", new Date().toISOString()),
-      );
-      statements.push(metaUpsert(db, "price_updated_count", String(updated)));
-      statements.push(
-        metaUpsert(db, "price_total_count", String(rows.length)),
-      );
-      await runBatch(db, statements);
-
-      let financialTaskStarted = false;
-      try {
-        await ctx.agent.spawnTask(FINANCIAL_REFRESH_TASK, {
-          expectsAction: "applyFinancials",
-        });
-        financialTaskStarted = true;
-      } catch {
-        financialTaskStarted = false;
-      }
+      const { updated, total } = await refreshPrices(db);
+      const financialTaskStarted = await startFinancialRefresh(ctx, db, true);
       ctx.invalidateQueries();
       return {
         ok: true,
         priceUpdated: updated,
-        priceTotal: rows.length,
+        priceTotal: total,
         financialTaskStarted,
       };
     },

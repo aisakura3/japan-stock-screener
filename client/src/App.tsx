@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 
@@ -224,6 +224,28 @@ export function App() {
     queryFn: () => api.getStocks({}),
   });
 
+  // Fetch fresh data just before use: opening the screener asks the server
+  // to re-fetch prices when they are stale (and to re-collect fundamentals
+  // when they are from a previous day). The button forces a price refresh.
+  const queryClient = useQueryClient();
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const refresh = useMutation({
+    mutationFn: async (force: boolean) =>
+      await api.refreshOnOpen({ force }),
+    onSuccess: () => setRefreshFailed(false),
+    onError: () => setRefreshFailed(true),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ["stocks"] });
+    },
+  });
+  const refreshMutate = refresh.mutate;
+  const autoRefreshStarted = useRef(false);
+  useEffect(() => {
+    if (autoRefreshStarted.current) return;
+    autoRefreshStarted.current = true;
+    refreshMutate(false);
+  }, [refreshMutate]);
+
   const [cond, setCond] = useState<CondState>(() => makeCondState());
   const [search, setSearch] = useState("");
   const [sector, setSector] = useState("all");
@@ -314,7 +336,7 @@ export function App() {
 
       <main className="mx-auto max-w-6xl px-4 pb-10">
         {/* Data status */}
-        <div className="flex flex-wrap gap-x-4 gap-y-1 pt-4 text-xs text-[var(--dim)]">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-4 text-xs text-[var(--dim)]">
           <span>
             データ更新:{" "}
             <span className="tnum text-[var(--text)]">
@@ -335,6 +357,20 @@ export function App() {
                 {query.data.priceTotalCount} 銘柄
               </span>
             )}
+          <button
+            type="button"
+            onClick={() => refresh.mutate(true)}
+            disabled={refresh.isPending}
+            className="min-h-9 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm text-[var(--text)] disabled:opacity-50"
+          >
+            {refresh.isPending ? "取得中…" : "データを更新"}
+          </button>
+          {refresh.isPending && <span>最新データを取得しています…</span>}
+          {refreshFailed && !refresh.isPending && (
+            <span className="text-[var(--accent2)]">
+              最新データの取得に失敗しました。前回のデータを表示しています
+            </span>
+          )}
         </div>
 
         {/* Hit counter */}
@@ -591,7 +627,7 @@ export function App() {
           <p>
             データ出典: Yahoo Finance（株価は約20分遅延）、銘柄一覧: JPX
             東証上場銘柄一覧。財務データ:{" "}
-            {fmtDateOnly(query.data?.financialAsOf ?? null)}時点の取得値をもとに、毎日自動で更新しています。
+            {fmtDateOnly(query.data?.financialAsOf ?? null)}時点の取得値です。株価はこの画面を開いたタイミングで取得し直し、財務データも前日以前のものは開いたときに再取得します。
           </p>
           <p className="pt-1">
             本アプリは銘柄の絞り込みを支援するもので、投資助言ではありません。投資判断はご自身の責任で行ってください。
